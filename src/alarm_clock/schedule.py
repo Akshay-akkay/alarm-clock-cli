@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from enum import Enum
+from itertools import pairwise
 
 # An alarm found up to this late still rings. Later than this, it is reported
 # as missed instead (DESIGN.md, D4).
@@ -185,7 +186,8 @@ def check_repeat(
         upcoming = following
     if not passed:
         return Verdict(Action.WAIT, upcoming)
-    return _judge(passed[-1], now, earlier=tuple(passed[:-1]))
+    *earlier, latest = passed
+    return _judge(latest, now, earlier=tuple(earlier))
 
 
 def check_snoozed_repeat(
@@ -231,19 +233,15 @@ def humanize(delta: timedelta) -> str:
 
     Shows the largest unit and the one below it, rounded down.
     """
-    total = max(0, int(delta.total_seconds()))
-    amounts = (
-        (total // 86400, "d"),
-        (total % 86400 // 3600, "h"),
-        (total % 3600 // 60, "m"),
-        (total % 60, "s"),
-    )
-    for index, (amount, unit) in enumerate(amounts):
+    seconds = max(0, int(delta.total_seconds()))
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    amounts = ((days, "d"), (hours, "h"), (minutes, "m"), (seconds, "s"))
+    # Each unit beside the one below it. Seconds have nothing below them.
+    for (amount, unit), (below, below_unit) in pairwise((*amounts, (0, ""))):
         if amount:
-            text = f"{amount}{unit}"
-            if index + 1 < len(amounts) and amounts[index + 1][0]:
-                text += f" {amounts[index + 1][0]}{amounts[index + 1][1]}"
-            return text
+            return f"{amount}{unit} {below}{below_unit}" if below else f"{amount}{unit}"
     return "0s"
 
 

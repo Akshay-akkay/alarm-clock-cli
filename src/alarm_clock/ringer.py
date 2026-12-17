@@ -30,7 +30,15 @@ GAP = 0.3  # seconds
 # A waiting ring looks at the clocks again at least this often. See _Limit.
 LOOK = 1.0  # seconds
 
+# How long to wait after Ctrl+D before listening again. See Ringer._read_line.
+CTRL_D_PAUSE = 0.05  # seconds
+
 PROMPT = "Press Enter to dismiss, or s then Enter to snooze."
+
+NO_KEYBOARD = (
+    "Can't read the keyboard here, so this alarm can't be answered. "
+    "It will stop by itself."
+)
 
 
 class Answer(Enum):
@@ -98,7 +106,7 @@ class Ringer:
 
         Only for a real terminal. Input from a pipe was written on purpose.
         """
-        if keyboard is None or not os.isatty(keyboard):
+        if not _is_terminal(keyboard):
             return
         try:
             termios.tcflush(keyboard, termios.TCIFLUSH)
@@ -136,22 +144,17 @@ class Ringer:
                 continue  # nothing typed yet; look at the clocks again
             if data:
                 self._typed += data
-            elif keyboard is not None and os.isatty(keyboard):
+            elif _is_terminal(keyboard):
                 # Ctrl+D. On a terminal it reads as "nothing", once, and the
                 # keyboard still works afterwards, so carry on listening. The
                 # short pause stops this spinning if the terminal has in fact
                 # gone away and every read comes back empty.
-                sleep(0.05)
+                sleep(CTRL_D_PAUSE)
             else:
                 # A closed stdin, or one that is not a keyboard. Asking it
                 # again would answer "nothing" at once, forever. Ring out the
                 # time instead.
-                print(
-                    "Can't read the keyboard here, so this alarm can't be answered. "
-                    "It will stop by itself.",
-                    file=out,
-                    flush=True,
-                )
+                print(NO_KEYBOARD, file=out, flush=True)
                 listening = False
         line, _, self._typed = self._typed.partition(b"\n")
         return line.decode("utf-8", errors="replace")
@@ -167,6 +170,10 @@ class Ringer:
             return os.read(keyboard, 4096) if ready else None
         except (OSError, ValueError):
             return b""
+
+
+def _is_terminal(keyboard: int | None) -> bool:
+    return keyboard is not None and os.isatty(keyboard)
 
 
 class _Limit:

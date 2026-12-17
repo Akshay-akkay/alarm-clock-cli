@@ -34,6 +34,15 @@ ON_TIME = timedelta(seconds=5)
 
 Checked = list[tuple[Alarm, Verdict]]
 
+# For a ring that ended without a snooze: what to record, and what to say.
+_ENDINGS = {
+    Answer.DISMISSED: (Outcome.DISMISSED, "Dismissed."),
+    Answer.UNANSWERED: (
+        Outcome.UNANSWERED,
+        "No answer, so it stopped. `alarm list` shows it as unanswered.",
+    ),
+}
+
 
 def _print(line: str) -> None:
     # Flushed, so that the line shows at once even when the output is piped.
@@ -101,7 +110,9 @@ class Watcher:
         checked = self._check_all(now, tz)
         self._announce_new(checked, now, tz)
         self._report_missed(checked, now, tz)
-        ringing = [pair for pair in checked if pair[1].action is Action.RING]
+        ringing = [
+            (alarm, verdict) for alarm, verdict in checked if verdict.action is Action.RING
+        ]
         if ringing:
             self._ring(ringing, tz)
 
@@ -122,23 +133,12 @@ class Watcher:
                     )
 
     def _report_missed(self, checked: Checked, now: datetime, tz: tzinfo) -> None:
-        """Report occurrences that are too late to ring. One line per alarm,
-        however many days it missed."""
+        """Report occurrences that are too late to ring, and record them."""
         changes: dict[int, Alarm | None] = {}
         for alarm, verdict in checked:
             if not verdict.missed:
                 continue
-            latest = verdict.missed[-1]
-            if len(verdict.missed) == 1:
-                self._say(
-                    f"Missed {alarm.name}: it was due {describe_moment(latest, tz)}, "
-                    f"{humanize(now - latest)} ago."
-                )
-            else:
-                self._say(
-                    f"Missed {alarm.name} {len(verdict.missed)} times, "
-                    f"most recently {describe_moment(latest, tz)}."
-                )
+            self._say(self._missed_line(alarm, verdict, now, tz))
             if verdict.action is Action.MISSED:
                 changes[alarm.id] = alarm.resolved(verdict.due, Outcome.MISSED)
             # Otherwise today's occurrence is about to ring, and recording that
@@ -153,22 +153,30 @@ class Watcher:
         # Nothing has been recorded up to here, on purpose. See the module
         # docstring. Ctrl+C during the ring leaves by the line above.
         now = self._now()  # the ring may have lasted two minutes
-        changes: dict[int, Alarm | None] = {}
+        changes: dict[int, Alarm | None]
         if answer is Answer.SNOOZED:
             until = now + SNOOZE
-            for alarm, verdict in ringing:
-                changes[alarm.id] = alarm.snoozed(verdict.due, until)
+            changes = {alarm.id: alarm.snoozed(verdict.due, until) for alarm, verdict in ringing}
             result = f"Snoozed until {until.astimezone(tz):%H:%M}."
-        elif answer is Answer.DISMISSED:
-            for alarm, verdict in ringing:
-                changes[alarm.id] = alarm.resolved(verdict.due, Outcome.DISMISSED)
-            result = "Dismissed."
         else:
-            for alarm, verdict in ringing:
-                changes[alarm.id] = alarm.resolved(verdict.due, Outcome.UNANSWERED)
-            result = "No answer, so it stopped. `alarm list` shows it as unanswered."
+            outcome, result = _ENDINGS[answer]
+            changes = {alarm.id: alarm.resolved(verdict.due, outcome) for alarm, verdict in ringing}
         self._store.apply(changes)
         self._say(result)
+
+    @staticmethod
+    def _missed_line(alarm: Alarm, verdict: Verdict, now: datetime, tz: tzinfo) -> str:
+        """One line per alarm, however many days it missed."""
+        latest = verdict.missed[-1]
+        if len(verdict.missed) == 1:
+            return (
+                f"Missed {alarm.name}: it was due {describe_moment(latest, tz)}, "
+                f"{humanize(now - latest)} ago."
+            )
+        return (
+            f"Missed {alarm.name} {len(verdict.missed)} times, "
+            f"most recently {describe_moment(latest, tz)}."
+        )
 
     @staticmethod
     def _ring_line(alarm: Alarm, verdict: Verdict, tz: tzinfo) -> str:

@@ -119,7 +119,8 @@ BREAKAGES = [
         "unreadable-file-treated-as-empty",
         "store.py",
         '        raise StoreError(\n            f"Can\'t read the alarm file',
-        '        return Contents()\n        raise StoreError(\n            f"Can\'t read the alarm file',
+        "        return Contents()\n"
+        '        raise StoreError(\n            f"Can\'t read the alarm file',
     ),
     Breakage(
         "second-watcher-allowed",
@@ -136,8 +137,8 @@ BREAKAGES = [
     Breakage(
         "id-reused-after-a-remove",
         "store.py",
-        "next_id=max([next_id, *(i + 1 for i in ids)])",
-        "next_id=max([1, *(i + 1 for i in ids)])",
+        "next_id=max([next_id, *(used + 1 for used in ids)])",
+        "next_id=max([1, *(used + 1 for used in ids)])",
     ),
     Breakage(
         "date-at-the-edge-of-the-calendar-is-a-traceback",
@@ -210,14 +211,16 @@ BREAKAGES = [
         "recorded-before-ringing",
         "watcher.py",
         "        answer = self._ringer.ring(",
-        "        self._store.apply({a.id: a.resolved(v.due, Outcome.DISMISSED) for a, v in ringing})\n"
+        "        self._store.apply(\n"
+        "            {a.id: a.resolved(v.due, Outcome.DISMISSED) for a, v in ringing}\n"
+        "        )\n"
         "        answer = self._ringer.ring(",
     ),
     Breakage(
         "snooze-not-stored",
         "watcher.py",
-        "changes[alarm.id] = alarm.snoozed(verdict.due, until)",
-        "pass",
+        "changes = {alarm.id: alarm.snoozed(verdict.due, until) for alarm, verdict in ringing}",
+        "changes = {}",
     ),
     Breakage(
         "miss-not-recorded",
@@ -228,8 +231,8 @@ BREAKAGES = [
     Breakage(
         "unanswered-treated-as-dismissed",
         "watcher.py",
-        "alarm.resolved(verdict.due, Outcome.UNANSWERED)",
-        "alarm.resolved(verdict.due, Outcome.DISMISSED)",
+        "        Outcome.UNANSWERED,\n",
+        "        Outcome.DISMISSED,\n",
     ),
     Breakage(
         "finished-alarms-checked-again",
@@ -250,16 +253,17 @@ BREAKAGES = [
         "        if alarm.snoozed_until is not None:",
     ),
     Breakage(
-        "dismiss-applies-to-the-first-alarm-only",
+        "snooze-applies-to-the-first-alarm-only",
         "watcher.py",
-        "        elif answer is Answer.DISMISSED:\n            for alarm, verdict in ringing:",
-        "        elif answer is Answer.DISMISSED:\n            for alarm, verdict in ringing[:1]:",
+        "alarm.snoozed(verdict.due, until) for alarm, verdict in ringing}",
+        "alarm.snoozed(verdict.due, until) for alarm, verdict in ringing[:1]}",
     ),
     Breakage(
-        "unanswered-applies-to-the-first-alarm-only",
+        # Dismissed and unanswered rings are recorded by the same line.
+        "the-end-of-a-ring-applies-to-the-first-alarm-only",
         "watcher.py",
-        "        else:\n            for alarm, verdict in ringing:",
-        "        else:\n            for alarm, verdict in ringing[:1]:",
+        "alarm.resolved(verdict.due, outcome) for alarm, verdict in ringing}",
+        "alarm.resolved(verdict.due, outcome) for alarm, verdict in ringing[:1]}",
     ),
     Breakage(
         "ring-not-recorded",
@@ -303,7 +307,7 @@ BREAKAGES = [
     Breakage(
         "ctrl-d-ends-the-keyboard",
         "ringer.py",
-        "            elif keyboard is not None and os.isatty(keyboard):",
+        "            elif _is_terminal(keyboard):",
         "            elif False:",
     ),
     Breakage(
@@ -384,9 +388,45 @@ def try_breakage(breakage: Breakage) -> tuple[str, str]:
             return "MISSED", f"{', '.join(breakage.test_files())} still passed"
         if said.startswith("HUNG"):
             return "MISSED", said
-        failed = [line.split("::", 1)[1].split(" ")[0] for line in said.splitlines()
-                  if line.startswith(("FAILED", "ERROR")) and "::" in line]
-        return "caught", f"by {failed[0]}" if failed else "the test run failed"
+        failed = first_failed_test(said)
+        return "caught", f"by {failed}" if failed else "the test run failed"
+
+
+def first_failed_test(said: str) -> str | None:
+    """The name of the first test pytest reported as failed, if it named one.
+
+    Reads lines such as "FAILED tests/test_store.py::test_name - AssertionError".
+    """
+    for line in said.splitlines():
+        if line.startswith(("FAILED", "ERROR")) and "::" in line:
+            return line.split("::", 1)[1].split(" ")[0]
+    return None
+
+
+def matching(only: list[str]) -> list[Breakage]:
+    """The entries whose name or file contains one of the words. All of them
+    when no word is given."""
+    if not only:
+        return list(BREAKAGES)
+    return [
+        breakage
+        for breakage in BREAKAGES
+        if any(word in breakage.name or word in breakage.file for word in only)
+    ]
+
+
+def report(chosen: list[Breakage], results: list[tuple[str, str]]) -> int:
+    """Print one line per entry and the totals. Returns the exit code."""
+    width = max(len(breakage.name) for breakage in chosen)
+    for breakage, (verdict, detail) in zip(chosen, results):
+        print(f"{verdict:<7} {breakage.name:<{width}}  {detail}")
+    verdicts = [verdict for verdict, _ in results]
+    caught = verdicts.count("caught")
+    print(f"\n{caught} of {len(chosen)} breakages caught.")
+    for word in ("MISSED", "STALE"):
+        if word in verdicts:
+            print(f"{verdicts.count(word)} {word}.")
+    return 0 if caught == len(chosen) else 1
 
 
 def main() -> int:
@@ -398,11 +438,7 @@ def main() -> int:
 
     names = [breakage.name for breakage in BREAKAGES]
     assert len(set(names)) == len(names), "two entries share a name"
-    chosen = [
-        breakage
-        for breakage in BREAKAGES
-        if not args.only or any(word in breakage.name or word in breakage.file for word in args.only)
-    ]
+    chosen = matching(args.only)
     if args.list:
         for breakage in chosen:
             print(f"{breakage.file:<12} {breakage.name}")
@@ -424,16 +460,7 @@ def main() -> int:
 
         results = list(pool.map(try_breakage, chosen))
 
-    width = max(len(breakage.name) for breakage in chosen)
-    for breakage, (verdict, detail) in zip(chosen, results):
-        print(f"{verdict:<7} {breakage.name:<{width}}  {detail}")
-    verdicts = [verdict for verdict, _ in results]
-    caught = verdicts.count("caught")
-    print(f"\n{caught} of {len(chosen)} breakages caught.")
-    for word in ("MISSED", "STALE"):
-        if word in verdicts:
-            print(f"{verdicts.count(word)} {word}.")
-    return 0 if caught == len(chosen) else 1
+    return report(chosen, results)
 
 
 if __name__ == "__main__":

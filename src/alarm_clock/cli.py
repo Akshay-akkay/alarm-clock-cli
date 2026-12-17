@@ -40,7 +40,6 @@ NO_WATCHER = (
     "Start one with `alarm run` and leave it open."
 )
 
-
 ZONE_UNKNOWN = (
     "Note: can't tell which time zone this Mac is in, so the current UTC offset "
     "is used. Alarms set by clock time may ring an hour off after a clock "
@@ -127,12 +126,7 @@ def _add(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> i
     # mistake in one argument never leaves a half-meant alarm behind.
     when = parse_when(args.when)
     label = _clean_label(args.label)
-    if args.daily:
-        days = EVERY_DAY
-    elif args.days is not None:
-        days = parse_days(args.days)
-    else:
-        days = None
+    days = _repeat_days(args)
 
     if isinstance(when, timedelta):
         if days is not None:
@@ -155,6 +149,16 @@ def _add(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> i
     return 0
 
 
+def _repeat_days(args: argparse.Namespace) -> frozenset[int] | None:
+    """The days asked for with --daily or --days. None for an alarm that
+    rings once."""
+    if args.daily:
+        return EVERY_DAY
+    if args.days is not None:
+        return parse_days(args.days)
+    return None
+
+
 def _list(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> int:
     alarms = store.load()
     if not alarms:
@@ -163,17 +167,22 @@ def _list(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> 
 
     rows = []
     for alarm in alarms:
-        moment, when = _status(alarm, now, tz)
-        repeats = _repeats_column(alarm)
-        rows.append((moment, alarm.id, (str(alarm.id), when, repeats, alarm.label)))
+        matters_at, when = _status(alarm, now, tz)
+        cells = (str(alarm.id), when, _repeats_column(alarm), alarm.label)
+        rows.append((matters_at, alarm.id, cells))
+    # Soonest first. The id settles a tie, so the order never changes by chance.
     rows.sort(key=lambda row: row[:2])
 
-    table = [("ID", "WHEN", "REPEATS", "LABEL"), *(cells for _, _, cells in rows)]
-    widths = [max(len(row[column]) for row in table) for column in range(4)]
-    for row in table:
-        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+    _print_table([("ID", "WHEN", "REPEATS", "LABEL"), *(cells for _, _, cells in rows)])
     _note_if_no_watcher(store)
     return 0
+
+
+def _print_table(rows: list[tuple[str, ...]]) -> None:
+    """Print the rows in columns, each as wide as its longest cell."""
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    for row in rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
 
 
 def _remove(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> int:
@@ -218,6 +227,7 @@ def _status(alarm: Alarm, now: datetime, tz: tzinfo) -> tuple[datetime, str]:
         # A repeating alarm can be due now and have missed earlier days too.
         earlier = f", missed {len(verdict.missed)}" if verdict.missed else ""
         return verdict.due, f"due now ({humanize(verdict.late_by)} late){earlier}"
+    # Too late to ring, and no watcher has recorded the miss yet.
     if not alarm.repeats:
         return verdict.due, f"missed {describe_moment(verdict.due, tz)}"
     upcoming = next_occurrence(alarm.clock, alarm.days, now, tz)

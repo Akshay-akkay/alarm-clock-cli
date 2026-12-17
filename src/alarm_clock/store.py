@@ -24,6 +24,7 @@ from datetime import datetime, time, tzinfo
 from enum import Enum
 from pathlib import Path
 from time import monotonic, sleep
+from typing import TextIO
 
 from alarm_clock.schedule import (
     EVERY_DAY,
@@ -39,6 +40,7 @@ FORMAT_VERSION = 1
 # How long `alarm run` keeps trying for the watcher lock before deciding that
 # another watcher really holds it. See Store.watcher_lock.
 WATCHER_START_WAIT = 0.3  # seconds
+WATCHER_RETRY_PAUSE = 0.01  # seconds between tries during that wait
 
 # Times in the file must fall in these years. The program only ever writes
 # times close to now. One near either end of the calendar cannot be converted
@@ -150,9 +152,7 @@ class Alarm:
         None means there is nothing left to keep: a dismissed one-off.
         """
         if self.repeats:
-            return replace(
-                self, after=max(self.after, as_utc(due)), snoozed_until=None, outcome=outcome
-            )
+            return replace(self, after=self._moved_past(due), snoozed_until=None, outcome=outcome)
         if outcome is Outcome.DISMISSED:
             return None
         # Keep the time it was actually due, which is the snooze time if it
@@ -163,8 +163,13 @@ class Alarm:
     def snoozed(self, due: datetime, until: datetime) -> "Alarm":
         """This alarm after the occurrence at `due` was snoozed until `until`."""
         if self.repeats:
-            return replace(self, after=max(self.after, as_utc(due)), snoozed_until=until)
+            return replace(self, after=self._moved_past(due), snoozed_until=until)
         return replace(self, snoozed_until=until)
+
+    def _moved_past(self, due: datetime) -> datetime:
+        """`after` for a repeating alarm once the occurrence at `due` has been
+        dealt with. It never moves back."""
+        return max(self.after, as_utc(due))
 
 
 @dataclass
@@ -199,8 +204,7 @@ class Store:
         Yields the current contents. Change them in place; they are saved when
         the block ends. If the block raises, nothing is saved.
         """
-        self.folder.mkdir(parents=True, exist_ok=True)
-        with open(self._lock_path, "a") as lock:
+        with self._lock_file(self._lock_path) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)  # waits its turn; released on close
             contents = self._read()
             yield contents
@@ -261,27 +265,32 @@ class Store:
 
         Refuses a second watcher, so that nothing rings twice.
         """
-        self.folder.mkdir(parents=True, exist_ok=True)
-        with open(self._watcher_lock_path, "a") as handle:
-            # `add` and `list` hold this lock for a few microseconds while
-            # they look for a watcher (watcher_running). A real watcher holds
-            # it for as long as it runs. So keep trying for a moment: only a
-            # real watcher is still in the way at the end of it.
-            give_up_at = monotonic() + WATCHER_START_WAIT
-            while True:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if monotonic() >= give_up_at:
-                        raise WatcherAlreadyRunning(
-                            "Another `alarm run` is already running. "
-                            "Use that one, or close it first."
-                        ) from None
-                    sleep(0.01)
+        with self._lock_file(self._watcher_lock_path) as handle:
+            self._take_watcher_lock(handle)
             yield
 
+    @staticmethod
+    def _take_watcher_lock(handle: TextIO) -> None:
+        # `add` and `list` hold this lock for a few microseconds while they
+        # look for a watcher (watcher_running). A real watcher holds it for as
+        # long as it runs. So keep trying for a moment: only a real watcher is
+        # still in the way at the end of it.
+        give_up_at = monotonic() + WATCHER_START_WAIT
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if monotonic() >= give_up_at:
+                    raise WatcherAlreadyRunning(
+                        "Another `alarm run` is already running. "
+                        "Use that one, or close it first."
+                    ) from None
+                sleep(WATCHER_RETRY_PAUSE)
+
     def watcher_running(self) -> bool:
+        """True while an `alarm run` holds the watcher lock. Looking takes the
+        lock for a moment and lets go of it again."""
         try:
             handle = open(self._watcher_lock_path, "rb")
         except FileNotFoundError:
@@ -293,7 +302,13 @@ class Store:
                 return True
             return False
 
-    # --- the file ----------------------------------------------------------
+    # --- the files ---------------------------------------------------------
+
+    def _lock_file(self, path: Path) -> TextIO:
+        """Open a lock file, making the folder the first time one is needed.
+        Closing the file lets go of any lock taken on it."""
+        self.folder.mkdir(parents=True, exist_ok=True)
+        return open(path, "a")
 
     def _read(self) -> Contents:
         try:
@@ -378,7 +393,7 @@ def _contents_from_json(raw: object) -> Contents:
         raise ValueError("two alarms have the same id")
     next_id = _positive_int(raw["next_id"], "next_id")
     # Never hand out an id that is in use, even if next_id was edited by hand.
-    return Contents(next_id=max([next_id, *(i + 1 for i in ids)]), alarms=alarms)
+    return Contents(next_id=max([next_id, *(used + 1 for used in ids)]), alarms=alarms)
 
 
 def _alarm_from_json(raw: object) -> Alarm:
