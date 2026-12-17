@@ -125,15 +125,22 @@ alarm run
 
 ```
 src/alarm_clock/
-  schedule.py   parsing times, next due time, late/missed decision. No file, clock or sound access.
-  store.py      the JSON file, locking, atomic save
-  ringer.py     sound, terminal bell fallback, reading the answer
-  watcher.py    the run loop: store + schedule + ringer
-  cli.py        argument parsing and output
+  schedule.py      parsing times, next due time, late/missed decision. No file, clock or sound access.
+  system_clock.py  the only module that reads the real time and time zone
+  store.py         the Alarm record, the JSON file, locking, atomic save
+  ringer.py        sound, terminal bell fallback, reading the answer
+  watcher.py       the run loop: store + schedule + ringer
+  cli.py           argument parsing and output, and where the alarms are kept
+  __main__.py      lets `python -m alarm_clock` run without installing
 tests/
+  conftest.py      values shared by the test files
 ```
 
-`schedule.py` takes the current time and time zone as arguments. That is what makes midnight, weekday and daylight-saving cases testable in milliseconds, without waiting or patching the system clock.
+`schedule.py` takes the current time and time zone as arguments. That is what makes midnight, weekday and daylight-saving cases testable in milliseconds, without waiting or patching the system clock. `system_clock.py` is the one place those two values are read from the system; everything else is handed them.
+
+The `Alarm` record lives in `store.py` because it is the thing that is stored. It holds no scheduling rules of its own: `Alarm.check` passes its fields to `schedule.py`.
+
+`cli.py` decides where the alarms are kept: the folder in D5, or the folder named by `ALARM_CLOCK_HOME` if that is set. The tests use it so they never touch real alarms.
 
 Alarm ids are small integers that are never reused, so `alarm remove 3` cannot hit a different alarm than the one you saw.
 

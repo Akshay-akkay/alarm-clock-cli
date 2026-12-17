@@ -2,6 +2,7 @@ from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from conftest import KOLKATA, ist
 
 from alarm_clock.schedule import (
     EVERY_DAY,
@@ -17,19 +18,11 @@ from alarm_clock.schedule import (
     parse_when,
 )
 
-# No daylight saving: UTC+5:30 all year. Used for everything except the
-# daylight-saving tests, so those are the only ones that depend on clock changes.
-KOLKATA = ZoneInfo("Asia/Kolkata")
-
 # Clocks go forward on 28 Mar 2027 (01:00 becomes 02:00)
 # and back on 31 Oct 2027 (02:00 becomes 01:00).
 LONDON = ZoneInfo("Europe/London")
 
 MON, TUE, WED, THU, FRI, SAT, SUN = range(7)
-
-
-def ist(*parts):
-    return datetime(*parts, tzinfo=KOLKATA)
 
 
 def utc(*parts):

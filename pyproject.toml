@@ -5,6 +5,9 @@ description = "A terminal alarm clock for macOS"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+alarm = "alarm_clock.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8"]
 

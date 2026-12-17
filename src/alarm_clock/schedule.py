@@ -115,7 +115,7 @@ def next_occurrence(
     tomorrow, and what stops an alarm from being due again the moment it has
     been handled.
     """
-    after = _as_utc(after)
+    after = as_utc(after)
     if not days:
         raise ValueError("days must not be empty")
     today = after.astimezone(tz).date()
@@ -159,7 +159,7 @@ class Verdict:
 
 def check_once(at: datetime, now: datetime) -> Verdict:
     """Decide what to do about an alarm due at one fixed instant."""
-    return _judge(_as_utc(at), _as_utc(now), earlier=())
+    return _judge(as_utc(at), as_utc(now), earlier=())
 
 
 def check_repeat(
@@ -172,7 +172,7 @@ def check_repeat(
     accounted for in one verdict, so a week of missed days gives one report
     and not seven rings.
     """
-    now = _as_utc(now)
+    now = as_utc(now)
     passed: list[datetime] = []
     upcoming = next_occurrence(clock, days, after, tz)
     while upcoming <= now:
@@ -223,11 +223,13 @@ def humanize(delta: timedelta) -> str:
 
 def describe_due(due: datetime, now: datetime, tz: tzinfo) -> str:
     """For example "Fri 18 Dec 07:30 (in 9h 42m)"."""
-    local = _as_utc(due).astimezone(tz)
+    local = as_utc(due).astimezone(tz)
     return f"{local:%a %d %b %H:%M} (in {humanize(due - now)})"
 
 
-def _as_utc(moment: datetime) -> datetime:
+def as_utc(moment: datetime) -> datetime:
+    """The same instant in UTC. A datetime with no time zone is refused,
+    because guessing its zone is how an alarm ends up hours off."""
     if moment.tzinfo is None or moment.utcoffset() is None:
         raise ValueError("naive datetime: pass one with a time zone")
     return moment.astimezone(UTC)
