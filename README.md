@@ -145,16 +145,17 @@ The tests themselves were checked. After each step the code was broken on purpos
 
 ### Tested by hand
 
-Two things cannot be tested automatically and matter most:
+Two things cannot be tested automatically and matter most. Both were done by hand, on the screen recording:
 
 | Check | How | Result |
 |---|---|---|
-| The sound is audible and loops until answered | `alarm run`, then `alarm add 5s` in another tab | Not done yet |
-| Sleeping past an alarm | Add an alarm 2 minutes away, close the lid for 5 minutes, open it: it should ring and say how late. Repeat with the lid closed for 15 minutes: it should report a miss and not ring. | Not done yet |
+| The sound is audible and loops until answered | `alarm run` in one tab, then an alarm a few seconds away from another | Passed. The sound was audible and looped until Enter was pressed. |
+| Sleeping past an alarm by less than 10 minutes | Add an alarm, close the lid for 5 minutes, open it | Passed. It rang and said how late it was. |
+| Sleeping past an alarm by more than 10 minutes | Add an alarm, close the lid for 15 minutes, open it | Passed. It reported a miss and did not ring. |
 
 ### Not tested
 
-- The laptop actually sleeping. The code that handles it is tested by moving a fake clock, which is not the same thing.
+- Closing the lid while an alarm is already ringing. The code that ends that ring is tested by moving a fake clock, not by sleeping the laptop.
 - A real clock change on a real machine. It is simulated with a time zone that has one.
 - Anything other than macOS.
 - A sound player that hangs without failing. Only a player that fails or is missing is covered.
