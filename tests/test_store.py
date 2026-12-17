@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from time import monotonic
 
@@ -14,6 +15,7 @@ from alarm_clock.schedule import Action
 from alarm_clock.store import (
     Alarm,
     NoSuchAlarm,
+    Outcome,
     Store,
     StoreError,
     WatcherAlreadyRunning,
@@ -73,6 +75,142 @@ def test_alarm_check_uses_the_scheduling_rules():
     assert verdict.due == datetime(2026, 12, 18, 9, 0, tzinfo=KOLKATA)
 
 
+def test_alarm_name():
+    assert Alarm(3, "Tea", at=LATER).name == "alarm 3 (Tea)"
+    assert Alarm(3, "", at=LATER).name == "alarm 3"
+
+
+def test_a_snoozed_alarm_is_checked_against_its_snooze_time():
+    snoozed = Alarm(1, "", at=LATER, snoozed_until=LATER + timedelta(minutes=5))
+
+    assert snoozed.check(LATER + timedelta(minutes=4), KOLKATA).action is Action.WAIT
+    verdict = snoozed.check(LATER + timedelta(minutes=5), KOLKATA)
+    assert verdict.action is Action.RING
+    assert verdict.due == LATER + timedelta(minutes=5)
+
+
+def snoozed_daily_standup():
+    """Daily at 09:00 in Kolkata. Friday's was snoozed until 09:05 and then
+    nobody was there for the snooze."""
+    friday = datetime(2026, 12, 18, 9, 0, tzinfo=KOLKATA)
+    alarm = Alarm(
+        1,
+        "Standup",
+        clock=time(9, 0),
+        days=frozenset(range(7)),
+        after=friday,
+        snoozed_until=friday + timedelta(minutes=5),
+    )
+    return alarm, friday
+
+
+def test_a_missed_snooze_on_a_repeating_alarm_is_one_miss_if_no_day_has_passed():
+    alarm, friday = snoozed_daily_standup()
+    snooze = friday + timedelta(minutes=5)
+
+    verdict = alarm.check(friday + timedelta(hours=1), KOLKATA)
+
+    assert verdict.action is Action.MISSED
+    assert verdict.due == snooze
+    assert verdict.missed == (snooze,)
+
+
+def test_a_missed_snooze_and_the_missed_days_after_it_are_one_verdict():
+    alarm, friday = snoozed_daily_standup()
+    day = timedelta(days=1)
+
+    verdict = alarm.check(friday + 3 * day + timedelta(hours=6), KOLKATA)  # Monday 15:00
+
+    assert verdict.action is Action.MISSED
+    assert verdict.due == friday + 3 * day
+    assert verdict.missed == (
+        friday + timedelta(minutes=5),  # the snooze
+        friday + day,
+        friday + 2 * day,
+        friday + 3 * day,
+    )
+
+
+def test_a_missed_snooze_does_not_stop_todays_alarm_from_ringing():
+    alarm, friday = snoozed_daily_standup()
+    saturday = friday + timedelta(days=1)
+
+    verdict = alarm.check(saturday + timedelta(minutes=2), KOLKATA)
+
+    assert verdict.action is Action.RING
+    assert verdict.due == saturday
+    assert verdict.late_by == timedelta(minutes=2)
+    assert verdict.missed == (friday + timedelta(minutes=5),)
+
+
+def test_a_snooze_that_is_waiting_or_due_is_all_that_matters_on_a_repeating_alarm():
+    alarm, friday = snoozed_daily_standup()
+    snooze = friday + timedelta(minutes=5)
+
+    assert alarm.check(friday + timedelta(minutes=4), KOLKATA).action is Action.WAIT
+    ringing = alarm.check(snooze + timedelta(minutes=10), KOLKATA)
+    assert ringing.action is Action.RING
+    assert ringing.due == snooze
+    assert ringing.missed == ()
+
+
+def test_only_a_one_off_with_an_outcome_is_finished():
+    assert not Alarm(1, "", at=LATER).finished
+    assert not Alarm(1, "", at=LATER, snoozed_until=LATER).finished
+    assert Alarm(1, "", at=LATER, outcome=Outcome.MISSED).finished
+    assert Alarm(1, "", at=LATER, outcome=Outcome.UNANSWERED).finished
+
+    repeating = Alarm(
+        2, "", clock=time(9, 0), days=WEEKDAYS, after=CREATED, outcome=Outcome.MISSED
+    )
+    assert not repeating.finished
+
+
+def test_an_alarm_refuses_an_outcome_that_is_not_one_or_a_finished_snooze():
+    with pytest.raises(ValueError, match="Outcome"):
+        Alarm(1, "", at=LATER, outcome="missed")
+    with pytest.raises(ValueError, match="finished"):
+        Alarm(1, "", at=LATER, outcome=Outcome.MISSED, snoozed_until=LATER)
+    with pytest.raises(ValueError, match="naive"):
+        Alarm(1, "", at=LATER, snoozed_until=datetime(2027, 1, 1, 7, 35))
+
+
+def test_what_becomes_of_a_one_off():
+    once = Alarm(1, "Tea", at=LATER, snoozed_until=LATER + timedelta(minutes=5))
+
+    assert once.resolved(LATER, Outcome.DISMISSED) is None
+    for outcome in (Outcome.MISSED, Outcome.UNANSWERED):
+        assert once.resolved(LATER, outcome) == Alarm(1, "Tea", at=LATER, outcome=outcome)
+
+    # When it was the snooze that rang or was missed, the snooze time is the
+    # one kept. The watcher reports that time, and `alarm list` reads this.
+    snooze = LATER + timedelta(minutes=5)
+    for outcome in (Outcome.MISSED, Outcome.UNANSWERED):
+        assert once.resolved(snooze, outcome) == Alarm(1, "Tea", at=snooze, outcome=outcome)
+
+    until = LATER + timedelta(minutes=9)
+    assert once.snoozed(LATER, until) == Alarm(1, "Tea", at=LATER, snoozed_until=until)
+
+
+def test_what_becomes_of_a_repeating_alarm():
+    repeating = Alarm(2, "Review", clock=time(9, 0), days=WEEKDAYS, after=CREATED)
+    due = CREATED + timedelta(hours=11)
+    until = due + timedelta(minutes=5)
+
+    for outcome in Outcome:
+        assert repeating.resolved(due, outcome) == replace(
+            repeating, after=due, outcome=outcome
+        )
+    assert repeating.snoozed(due, until) == replace(repeating, after=due, snoozed_until=until)
+
+    # When the snooze itself has rung: the snooze is cleared, and `after`
+    # never moves backwards.
+    snoozed = repeating.snoozed(due, until)
+    done = snoozed.resolved(until, Outcome.DISMISSED)
+    assert done == replace(repeating, after=until, outcome=Outcome.DISMISSED)
+    assert snoozed.resolved(CREATED - timedelta(days=1), Outcome.MISSED).after == due
+
+
 # --- reading and writing ---------------------------------------------------
 
 
@@ -129,6 +267,22 @@ def test_the_file_is_readable_json(store):
     }
 
 
+def test_a_snooze_and_an_outcome_survive_a_restart(store):
+    once = store.add("Tea", at=LATER)
+    repeating = store.add("Review", clock=time(9, 0), days=WEEKDAYS, after=CREATED)
+    snoozed = replace(once, snoozed_until=LATER + timedelta(minutes=5))
+    missed = replace(repeating, outcome=Outcome.MISSED)
+
+    store.apply({1: snoozed, 2: missed})
+
+    assert reopened(store).load() == [snoozed, missed]
+    raw = json.loads(store.path.read_text())["alarms"]
+    assert raw[0]["snoozed_until"] == "2027-01-01T07:35:00+00:00"
+    assert "outcome" not in raw[0]
+    assert raw[1]["outcome"] == "missed"
+    assert "snoozed_until" not in raw[1]
+
+
 def test_labels_keep_their_characters(store):
     store.add('Tea ☕ "break"\\', at=LATER)
     assert reopened(store).load()[0].label == 'Tea ☕ "break"\\'
@@ -177,6 +331,36 @@ def test_removing_an_unknown_id_says_so_and_changes_nothing(store):
     with pytest.raises(NoSuchAlarm, match="No alarm with id 7"):
         store.remove(7)
     assert store.path.read_bytes() == before
+
+
+# --- apply -----------------------------------------------------------------
+
+
+def test_apply_replaces_and_removes_by_id_and_leaves_the_rest(store):
+    one = store.add("one", at=LATER)
+    two = store.add("two", at=LATER)
+    three = store.add("three", at=LATER)
+
+    store.apply({1: replace(one, outcome=Outcome.MISSED), 2: None})
+
+    assert reopened(store).load() == [replace(one, outcome=Outcome.MISSED), three]
+    assert store.add("four", at=LATER).id == 4  # removing this way frees no id either
+    assert two not in store.load()
+
+
+def test_apply_does_not_bring_back_an_alarm_that_was_removed_meanwhile(store):
+    one = store.add("one", at=LATER)
+    store.add("two", at=LATER)
+    store.remove(1)
+
+    store.apply({1: replace(one, snoozed_until=LATER)})
+
+    assert [alarm.label for alarm in reopened(store).load()] == ["two"]
+
+
+def test_apply_with_nothing_to_change_touches_nothing(store):
+    store.apply({})
+    assert not store.folder.exists()
 
 
 # --- failure half way through ----------------------------------------------
@@ -270,6 +454,15 @@ UNREADABLE = {
     "repeating since the end of the calendar": file_with(
         {**GOOD_REPEAT, "after": "9999-12-25T00:00:00+00:00"}
     ),
+    "an outcome we do not know": file_with({**GOOD_ONCE, "outcome": "exploded"}),
+    "outcome is empty": file_with({**GOOD_ONCE, "outcome": None}),
+    "snooze time is not a time": file_with({**GOOD_ONCE, "snoozed_until": "later"}),
+    "snooze time has no zone": file_with(
+        {**GOOD_REPEAT, "snoozed_until": "2027-01-01T07:35:00"}
+    ),
+    "finished and snoozed at once": file_with(
+        {**GOOD_ONCE, "outcome": "missed", "snoozed_until": "2027-01-01T07:35:00+00:00"}
+    ),
     "two alarms share an id": file_with(GOOD_ONCE, {**GOOD_REPEAT, "id": 1}),
     "one-off and repeating at once": file_with({**GOOD_REPEAT, "at": GOOD_ONCE["at"]}),
     "neither one-off nor repeating": file_with({"id": 1, "label": "x"}),
@@ -286,6 +479,11 @@ UNREADABLE = {
 def test_the_good_examples_really_are_readable(store):
     store.folder.mkdir(parents=True)
     store.path.write_text(file_with(GOOD_ONCE, GOOD_REPEAT))
+    assert [alarm.id for alarm in store.load()] == [1, 2]
+
+    snoozed = {**GOOD_ONCE, "snoozed_until": "2027-01-01T07:35:00+00:00"}
+    missed = {**GOOD_REPEAT, "outcome": "missed"}
+    store.path.write_text(file_with(snoozed, missed))
     assert [alarm.id for alarm in store.load()] == [1, 2]
 
 

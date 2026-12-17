@@ -2,6 +2,9 @@
 
 Exit codes: 0 for success, 1 when something is wrong with the stored alarms or
 the alarm asked for, 2 when the command was typed wrongly.
+
+`alarm run` is the watcher. It stays open until Ctrl+C, which is the normal
+way to stop it, so that exits with 0 too.
 """
 
 import argparse
@@ -10,13 +13,15 @@ import sys
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
-from alarm_clock import system_clock
+from alarm_clock import system_clock, watcher
+from alarm_clock.ringer import Ringer
 from alarm_clock.schedule import (
     DAY_NAMES,
     EVERY_DAY,
     Action,
     ScheduleError,
     describe_due,
+    describe_moment,
     humanize,
     next_occurrence,
     parse_days,
@@ -26,6 +31,9 @@ from alarm_clock.store import Alarm, Store, StoreError
 
 # Set this to keep the alarms somewhere else. The tests use it.
 HOME_VARIABLE = "ALARM_CLOCK_HOME"
+
+# Set this to "off" and `alarm run` shows alarms without making a sound.
+SOUND_VARIABLE = "ALARM_CLOCK_SOUND"
 
 NO_WATCHER = (
     "Note: no watcher is running, so nothing will ring. "
@@ -104,6 +112,10 @@ def _parser() -> argparse.ArgumentParser:
     remove = commands.add_parser("remove", help="remove an alarm")
     remove.add_argument("id", metavar="ID", type=int, help="the id shown by `alarm list`")
 
+    commands.add_parser(
+        "run", help="watch the clock and ring the alarms; leave it open in a terminal"
+    )
+
     return parser
 
 
@@ -138,7 +150,7 @@ def _add(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> i
     # at the moment the alarm fails to go off.
     due = alarm.check(now, tz).due
     then = f", then every {_every(alarm)}" if alarm.repeats else ""
-    print(f"Added {_name(alarm)}. Rings {describe_due(due, now, tz)}{then}.")
+    print(f"Added {alarm.name}. Rings {describe_due(due, now, tz)}{then}.")
     _note_if_no_watcher(store)
     return 0
 
@@ -166,11 +178,23 @@ def _list(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> 
 
 def _remove(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> int:
     alarm = store.remove(args.id)
-    print(f"Removed {_name(alarm)}.")
+    print(f"Removed {alarm.name}.")
     return 0
 
 
-_COMMANDS = {"add": _add, "list": _list, "remove": _remove}
+def _run(args: argparse.Namespace, store: Store, now: datetime, tz: tzinfo) -> int:
+    # `now` and `tz` are from the moment the command started. The watcher
+    # runs for hours, so it reads the clock and the time zone itself.
+    silent = os.environ.get(SOUND_VARIABLE) == "off"
+    ringer = Ringer(command=None) if silent else Ringer()
+    try:
+        watcher.run(store, ringer)
+    except KeyboardInterrupt:
+        print("\nStopped. Alarms won't ring until `alarm run` is started again.")
+    return 0
+
+
+_COMMANDS = {"add": _add, "list": _list, "remove": _remove, "run": _run}
 
 
 # --- wording ---------------------------------------------------------------
@@ -178,22 +202,27 @@ _COMMANDS = {"add": _add, "list": _list, "remove": _remove}
 
 def _status(alarm: Alarm, now: datetime, tz: tzinfo) -> tuple[datetime, str]:
     """When the alarm matters next, and how to say it. Sorted on the first."""
+    if alarm.finished:
+        # A one-off that was missed or went unanswered. It stays listed until
+        # removed, so that there is a second place to find out.
+        return alarm.at, f"{alarm.outcome.value} {describe_moment(alarm.at, tz)}"
     verdict = alarm.check(now, tz)
     if verdict.action is Action.WAIT:
-        return verdict.due, describe_due(verdict.due, now, tz)
+        when = describe_due(verdict.due, now, tz)
+        if alarm.snoozed_until is not None:
+            when += ", snoozed"
+        elif alarm.outcome is not None:
+            when += f", last: {alarm.outcome.value}"
+        return verdict.due, when
     if verdict.action is Action.RING:
         # A repeating alarm can be due now and have missed earlier days too.
         earlier = f", missed {len(verdict.missed)}" if verdict.missed else ""
         return verdict.due, f"due now ({humanize(verdict.late_by)} late){earlier}"
     if not alarm.repeats:
-        return verdict.due, f"missed {verdict.due.astimezone(tz):%a %d %b %H:%M}"
+        return verdict.due, f"missed {describe_moment(verdict.due, tz)}"
     upcoming = next_occurrence(alarm.clock, alarm.days, now, tz)
     missed = len(verdict.missed)
     return upcoming, f"{describe_due(upcoming, now, tz)}, missed {missed}"
-
-
-def _name(alarm: Alarm) -> str:
-    return f"alarm {alarm.id} ({alarm.label})" if alarm.label else f"alarm {alarm.id}"
 
 
 def _day_names(alarm: Alarm) -> list[str]:

@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 from conftest import CHILD_ENV, KOLKATA, ist
 
-from alarm_clock.cli import HOME_VARIABLE, default_folder, main
+from alarm_clock import watcher
+from alarm_clock.cli import HOME_VARIABLE, SOUND_VARIABLE, default_folder, main
+from alarm_clock.ringer import AFPLAY
 from alarm_clock.schedule import EVERY_DAY
-from alarm_clock.store import Alarm, Store
+from alarm_clock.store import Alarm, Outcome, Store
 
 # A Thursday evening. The same moment as the example in DESIGN.md.
 NOW = ist(2026, 12, 17, 21, 48)
@@ -219,6 +221,48 @@ def test_list_does_not_mention_misses_when_there_are_none(alarm):
     assert "missed" not in out
 
 
+def test_list_shows_a_snoozed_alarm_with_the_time_it_will_ring_again(alarm, folder):
+    alarm("add", "10m", "--label", "Tea")
+    [tea] = stored(folder)
+    Store(folder).apply({1: tea.snoozed(tea.at, NOW + timedelta(minutes=17))})
+
+    _, out, _ = alarm("list", now=NOW + timedelta(minutes=13))
+
+    assert out.splitlines()[1] == "1   Thu 17 Dec 22:05 (in 4m), snoozed  once     Tea"
+
+
+@pytest.mark.parametrize("outcome", [Outcome.MISSED, Outcome.UNANSWERED])
+def test_list_keeps_showing_a_one_off_that_was_missed_or_went_unanswered(
+    alarm, folder, outcome
+):
+    alarm("add", "10m", "--label", "Tea")
+    [tea] = stored(folder)
+    Store(folder).apply({1: tea.resolved(tea.at, outcome)})
+
+    _, out, _ = alarm("list", now=NOW + timedelta(days=2))
+
+    assert out.splitlines()[1].split() == [
+        "1", outcome.value, "Thu", "17", "Dec", "21:58", "once", "Tea",
+    ]  # fmt: skip
+
+
+def test_list_shows_how_a_repeating_alarm_last_ended(alarm, folder):
+    alarm("add", "09:00", "--daily", "--label", "Standup")
+    [standup] = stored(folder)
+    Store(folder).apply({1: standup.resolved(ist(2026, 12, 18, 9, 0), Outcome.UNANSWERED)})
+
+    _, out, _ = alarm("list", now=ist(2026, 12, 18, 9, 30))
+
+    assert "Sat 19 Dec 09:00 (in 23h 30m), last: unanswered" in out
+
+
+def test_list_says_nothing_about_last_time_for_an_alarm_that_has_not_rung(alarm):
+    alarm("add", "09:00", "--daily")
+    _, out, _ = alarm("list")
+    assert "last:" not in out
+    assert "snoozed" not in out
+
+
 # --- remove ----------------------------------------------------------------
 
 
@@ -247,6 +291,74 @@ def test_a_removed_id_is_not_given_to_the_next_alarm(alarm):
     alarm("remove", "2")
     _, out, _ = alarm("add", "30m")
     assert out.startswith("Added alarm 3.")
+
+
+# --- run -------------------------------------------------------------------
+# The watcher itself is tested in test_watcher.py. These cover how the command
+# starts it and what happens around it.
+
+
+def test_run_stops_cleanly_on_ctrl_c(alarm, monkeypatch):
+    def interrupted_at_once(store, ringer):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(watcher, "run", interrupted_at_once)
+
+    code, out, err = alarm("run")
+
+    assert code == 0
+    assert out == "\nStopped. Alarms won't ring until `alarm run` is started again.\n"
+    assert err == ""
+
+
+def test_run_watches_the_same_folder_the_other_commands_use(alarm, folder, monkeypatch):
+    seen = []
+    monkeypatch.setattr(watcher, "run", lambda store, ringer: seen.append(store))
+
+    alarm("run")
+
+    assert seen[0].folder == folder
+
+
+def test_run_is_refused_while_another_watcher_is_running(alarm, folder):
+    with Store(folder).watcher_lock():
+        code, out, err = alarm("run")
+
+    assert code == 1
+    assert out == ""
+    assert err == (
+        "alarm: Another `alarm run` is already running. Use that one, or close it first.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("setting", "command"), [(None, AFPLAY), ("off", None), ("on", AFPLAY), ("", AFPLAY)]
+)
+def test_run_makes_the_real_sound_unless_it_is_switched_off(
+    alarm, monkeypatch, setting, command
+):
+    seen = []
+    monkeypatch.setattr(watcher, "run", lambda store, ringer: seen.append(ringer))
+    if setting is None:
+        monkeypatch.delenv(SOUND_VARIABLE, raising=False)
+    else:
+        monkeypatch.setenv(SOUND_VARIABLE, setting)
+
+    alarm("run")
+
+    assert seen[0].command == command
+
+
+def test_run_with_an_unreadable_alarm_file_stops_with_the_reason(alarm, folder):
+    folder.mkdir()
+    (folder / "alarms.json").write_text("{ not json")
+
+    code, out, err = alarm("run")
+
+    assert code == 1
+    assert "has not been changed" in err
+    assert (folder / "alarms.json").read_text() == "{ not json"
+    assert not Store(folder).watcher_running()
 
 
 # --- when the stored alarms cannot be read ---------------------------------

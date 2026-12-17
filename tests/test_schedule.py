@@ -11,6 +11,7 @@ from alarm_clock.schedule import (
     ScheduleError,
     check_once,
     check_repeat,
+    check_snoozed_repeat,
     describe_due,
     humanize,
     next_occurrence,
@@ -420,6 +421,60 @@ def test_repeat_fails_loudly_instead_of_hanging(monkeypatch):
         check_repeat(
             NINE, EVERY_DAY, after=ist(2026, 12, 16, 9, 0), now=ist(2026, 12, 17, 9, 5), tz=KOLKATA
         )
+
+
+# --- check_snoozed_repeat --------------------------------------------------
+# Daily at 09:00. Friday's alarm rang and was snoozed until 09:05.
+
+FRIDAY = ist(2026, 12, 18, 9, 0)
+SNOOZE_TIME = ist(2026, 12, 18, 9, 5)
+
+
+def snoozed_daily(now):
+    return check_snoozed_repeat(SNOOZE_TIME, NINE, EVERY_DAY, after=FRIDAY, now=now, tz=KOLKATA)
+
+
+def test_snoozed_repeat_waits_for_the_snooze():
+    verdict = snoozed_daily(ist(2026, 12, 18, 9, 4))
+    assert verdict.action is Action.WAIT
+    assert verdict.due == SNOOZE_TIME
+
+
+def test_snoozed_repeat_rings_the_snooze_on_time_or_a_little_late():
+    on_time = snoozed_daily(SNOOZE_TIME)
+    assert (on_time.action, on_time.due, on_time.missed) == (Action.RING, SNOOZE_TIME, ())
+
+    late = snoozed_daily(SNOOZE_TIME + GRACE)
+    assert (late.action, late.due, late.late_by) == (Action.RING, SNOOZE_TIME, GRACE)
+    assert late.missed == ()
+
+
+def test_snoozed_repeat_missed_snooze_alone_is_one_miss():
+    verdict = snoozed_daily(ist(2026, 12, 18, 10, 0))
+    assert verdict.action is Action.MISSED
+    assert verdict.due == SNOOZE_TIME
+    assert verdict.missed == (SNOOZE_TIME,)
+
+
+def test_snoozed_repeat_missed_snooze_and_missed_days_are_one_verdict():
+    verdict = snoozed_daily(ist(2026, 12, 21, 15, 0))  # Monday afternoon
+    assert verdict.action is Action.MISSED
+    assert verdict.due == ist(2026, 12, 21, 9, 0)
+    assert verdict.late_by == timedelta(hours=6)
+    assert verdict.missed == (
+        SNOOZE_TIME,
+        ist(2026, 12, 19, 9, 0),
+        ist(2026, 12, 20, 9, 0),
+        ist(2026, 12, 21, 9, 0),
+    )
+
+
+def test_snoozed_repeat_missed_snooze_still_lets_todays_alarm_ring():
+    verdict = snoozed_daily(ist(2026, 12, 19, 9, 2))  # Saturday, two minutes late
+    assert verdict.action is Action.RING
+    assert verdict.due == ist(2026, 12, 19, 9, 0)
+    assert verdict.late_by == timedelta(minutes=2)
+    assert verdict.missed == (SNOOZE_TIME,)
 
 
 # --- humanize and describe_due ---------------------------------------------

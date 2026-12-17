@@ -8,7 +8,7 @@ Datetimes passed in must be timezone-aware. Datetimes returned are in UTC.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from enum import Enum
 
@@ -188,6 +188,32 @@ def check_repeat(
     return _judge(passed[-1], now, earlier=tuple(passed[:-1]))
 
 
+def check_snoozed_repeat(
+    snoozed_until: datetime,
+    clock: time,
+    days: frozenset[int],
+    after: datetime,
+    now: datetime,
+    tz: tzinfo,
+) -> Verdict:
+    """Decide what to do about a repeating alarm that has been snoozed.
+
+    While the snooze is waiting or ringing it is all that matters: the next
+    regular occurrence is most of a day away.
+
+    If the snooze itself was missed, whole days may have been missed since
+    then too. Those go into the same verdict, so that the user gets one report
+    and not two, and today's occurrence still rings if it is recent enough.
+    """
+    snooze = check_once(snoozed_until, now)
+    if snooze.action is not Action.MISSED:
+        return snooze
+    regular = check_repeat(clock, days, after, now, tz)
+    if regular.action is Action.WAIT:
+        return snooze
+    return replace(regular, missed=(*snooze.missed, *regular.missed))
+
+
 def _judge(due: datetime, now: datetime, earlier: tuple[datetime, ...]) -> Verdict:
     if due > now:
         return Verdict(Action.WAIT, due)
@@ -221,10 +247,14 @@ def humanize(delta: timedelta) -> str:
     return "0s"
 
 
+def describe_moment(moment: datetime, tz: tzinfo) -> str:
+    """For example "Fri 18 Dec 07:30"."""
+    return f"{as_utc(moment).astimezone(tz):%a %d %b %H:%M}"
+
+
 def describe_due(due: datetime, now: datetime, tz: tzinfo) -> str:
     """For example "Fri 18 Dec 07:30 (in 9h 42m)"."""
-    local = as_utc(due).astimezone(tz)
-    return f"{local:%a %d %b %H:%M} (in {humanize(due - now)})"
+    return f"{describe_moment(due, tz)} (in {humanize(due - now)})"
 
 
 def as_utc(moment: datetime) -> datetime:

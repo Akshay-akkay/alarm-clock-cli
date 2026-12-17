@@ -19,12 +19,20 @@ import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, time, tzinfo
+from enum import Enum
 from pathlib import Path
 from time import monotonic, sleep
 
-from alarm_clock.schedule import EVERY_DAY, Verdict, as_utc, check_once, check_repeat
+from alarm_clock.schedule import (
+    EVERY_DAY,
+    Verdict,
+    as_utc,
+    check_once,
+    check_repeat,
+    check_snoozed_repeat,
+)
 
 FORMAT_VERSION = 1
 
@@ -50,17 +58,30 @@ class WatcherAlreadyRunning(StoreError):
     pass
 
 
+class Outcome(Enum):
+    """How the most recent occurrence of an alarm ended."""
+
+    DISMISSED = "dismissed"
+    UNANSWERED = "unanswered"  # it rang until it gave up, and nobody answered
+    MISSED = "missed"  # found too late to ring (schedule.GRACE)
+
+
 @dataclass(frozen=True)
 class Alarm:
     """One alarm. It is either a one-off or repeating, never both.
 
-    One-off: `at` is the instant it is due.
+    One-off: `at` is the instant it is due. Once it is finished, `at` is the
+    instant it was last due, which is the snooze time if it had been snoozed.
+    That is the time the watcher reported, so `alarm list` shows the same one.
 
     Repeating: `clock` is the wall-clock time, `days` the weekdays (Monday is
     0), and `after` the last occurrence that was dealt with, or the moment the
     alarm was created. The next due time is worked out from these each time
     rather than stored, so it follows the local clock through a clock change
     or a change of time zone.
+
+    `snoozed_until` is set while the alarm is snoozed; it rings then.
+    `outcome` is how its most recent occurrence ended, for `alarm list`.
     """
 
     id: int
@@ -69,6 +90,8 @@ class Alarm:
     clock: time | None = None
     days: frozenset[int] = frozenset()
     after: datetime | None = None
+    snoozed_until: datetime | None = None
+    outcome: Outcome | None = None
 
     def __post_init__(self) -> None:
         repeat_parts = (self.clock is not None, bool(self.days), self.after is not None)
@@ -81,20 +104,67 @@ class Alarm:
             raise ValueError("days must be 0 (Monday) to 6 (Sunday)")
         # Held in UTC, so the file never depends on the zone an alarm was
         # typed in. as_utc also refuses a time with no zone.
-        for name in ("at", "after"):
+        for name in ("at", "after", "snoozed_until"):
             moment = getattr(self, name)
             if moment is not None:
                 object.__setattr__(self, name, as_utc(moment))
+        if self.outcome is not None and not isinstance(self.outcome, Outcome):
+            raise ValueError("outcome must be an Outcome")
+        if self.finished and self.snoozed_until is not None:
+            raise ValueError("a finished alarm cannot also be snoozed")
 
     @property
     def repeats(self) -> bool:
         return self.at is None
 
+    @property
+    def finished(self) -> bool:
+        """True for a one-off that has had its turn. It is kept only so that
+        `alarm list` can show what became of it, and the watcher leaves it
+        alone. A repeating alarm is never finished."""
+        return self.at is not None and self.outcome is not None
+
+    @property
+    def name(self) -> str:
+        """For messages: "alarm 3 (Tea)", or "alarm 3" with no label."""
+        return f"alarm {self.id} ({self.label})" if self.label else f"alarm {self.id}"
+
     def check(self, now: datetime, tz: tzinfo) -> Verdict:
-        """Wait, ring, or report as missed. See schedule.py."""
+        """Wait, ring, or report as missed. See schedule.py.
+
+        Not meaningful for a finished alarm; check `finished` first.
+        """
+        # No rules here: each kind of alarm hands its fields to schedule.py.
         if self.at is not None:
-            return check_once(self.at, now)
+            due = self.at if self.snoozed_until is None else self.snoozed_until
+            return check_once(due, now)
+        if self.snoozed_until is not None:
+            return check_snoozed_repeat(
+                self.snoozed_until, self.clock, self.days, self.after, now, tz
+            )
         return check_repeat(self.clock, self.days, self.after, now, tz)
+
+    def resolved(self, due: datetime, outcome: Outcome) -> "Alarm | None":
+        """This alarm after the occurrence at `due` ended with `outcome`.
+
+        None means there is nothing left to keep: a dismissed one-off.
+        """
+        if self.repeats:
+            return replace(
+                self, after=max(self.after, as_utc(due)), snoozed_until=None, outcome=outcome
+            )
+        if outcome is Outcome.DISMISSED:
+            return None
+        # Keep the time it was actually due, which is the snooze time if it
+        # had been snoozed. The watcher reports that time, and `alarm list`
+        # must not show a different one.
+        return replace(self, at=as_utc(due), snoozed_until=None, outcome=outcome)
+
+    def snoozed(self, due: datetime, until: datetime) -> "Alarm":
+        """This alarm after the occurrence at `due` was snoozed until `until`."""
+        if self.repeats:
+            return replace(self, after=max(self.after, as_utc(due)), snoozed_until=until)
+        return replace(self, snoozed_until=until)
 
 
 @dataclass
@@ -167,6 +237,21 @@ class Store:
             raise NoSuchAlarm(
                 f"No alarm with id {alarm_id}. Run `alarm list` to see the ids."
             )
+
+    def apply(self, changes: dict[int, Alarm | None]) -> None:
+        """Replace alarms by id. None removes one.
+
+        An id that is no longer stored is skipped. The user removed that alarm
+        while the watcher was busy with it, and writing it back would undo that.
+        """
+        if not changes:
+            return
+        with self.editing() as contents:
+            contents.alarms[:] = [
+                changed
+                for alarm in contents.alarms
+                if (changed := changes.get(alarm.id, alarm)) is not None
+            ]
 
     # --- the watcher -------------------------------------------------------
 
@@ -245,6 +330,8 @@ class Store:
 _TOP_FIELDS = {"version", "next_id", "alarms"}
 _ONCE_FIELDS = {"id", "label", "at"}
 _REPEAT_FIELDS = {"id", "label", "clock", "days", "after"}
+# Written only when set, so most alarms stay as short as before.
+_OPTIONAL_FIELDS = {"snoozed_until", "outcome"}
 
 
 def _contents_to_json(contents: Contents) -> dict:
@@ -257,14 +344,20 @@ def _contents_to_json(contents: Contents) -> dict:
 
 def _alarm_to_json(alarm: Alarm) -> dict:
     if alarm.repeats:
-        return {
+        raw = {
             "id": alarm.id,
             "label": alarm.label,
             "clock": alarm.clock.strftime("%H:%M"),
             "days": sorted(alarm.days),
             "after": alarm.after.isoformat(),
         }
-    return {"id": alarm.id, "label": alarm.label, "at": alarm.at.isoformat()}
+    else:
+        raw = {"id": alarm.id, "label": alarm.label, "at": alarm.at.isoformat()}
+    if alarm.snoozed_until is not None:
+        raw["snoozed_until"] = alarm.snoozed_until.isoformat()
+    if alarm.outcome is not None:
+        raw["outcome"] = alarm.outcome.value
+    return raw
 
 
 def _contents_from_json(raw: object) -> Contents:
@@ -291,7 +384,7 @@ def _contents_from_json(raw: object) -> Contents:
 def _alarm_from_json(raw: object) -> Alarm:
     if not isinstance(raw, dict):
         raise TypeError("an alarm is not an object")
-    if set(raw) not in (_ONCE_FIELDS, _REPEAT_FIELDS):
+    if set(raw) - _OPTIONAL_FIELDS not in (_ONCE_FIELDS, _REPEAT_FIELDS):
         raise ValueError(
             f"an alarm has the fields {sorted(raw)}, which is neither a one-off "
             "nor a repeating alarm"
@@ -300,8 +393,13 @@ def _alarm_from_json(raw: object) -> Alarm:
     label = raw["label"]
     if not isinstance(label, str):
         raise TypeError(f"alarm {alarm_id}: the label is not text")
+    extras = {}
+    if "snoozed_until" in raw:
+        extras["snoozed_until"] = _instant(raw["snoozed_until"])
+    if "outcome" in raw:
+        extras["outcome"] = Outcome(raw["outcome"])  # ValueError if not one of ours
     if "at" in raw:
-        return Alarm(alarm_id, label, at=_instant(raw["at"]))
+        return Alarm(alarm_id, label, at=_instant(raw["at"]), **extras)
     days = raw["days"]
     if not isinstance(days, list) or not all(type(day) is int for day in days):
         raise TypeError(f"alarm {alarm_id}: `days` is not a list of numbers")
@@ -311,6 +409,7 @@ def _alarm_from_json(raw: object) -> Alarm:
         clock=datetime.strptime(raw["clock"], "%H:%M").time(),
         days=frozenset(days),
         after=_instant(raw["after"]),
+        **extras,
     )
 
 

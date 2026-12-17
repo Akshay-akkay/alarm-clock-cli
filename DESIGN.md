@@ -114,6 +114,8 @@ alarm run
 - **Enter** dismisses. **s + Enter** snoozes for 5 minutes. A snooze is saved, so it survives a restart.
 - After 2 minutes with no answer the ring stops and the alarm is recorded as unanswered.
 - Alarms due at the same moment ring together, and one answer applies to all of them.
+- Anything typed in the watcher's terminal before a ring starts is thrown away when it starts. The watcher sits in a tab for hours, and a stray Enter pressed there earlier would otherwise wait in the terminal's buffer and dismiss the next alarm the instant it rang, before anyone heard it. This applies to a real terminal only; input sent through a pipe is kept.
+- Setting `ALARM_CLOCK_SOUND=off` makes `alarm run` show alarms without any sound. Everything else behaves the same. The end-to-end test uses it, and it is the only setting the ringer has.
 
 ### After an alarm
 
@@ -148,7 +150,7 @@ Alarm ids are small integers that are never reused, so `alarm remove 3` cannot h
 
 1. **Unit tests with an injected clock:** time parsing, "already passed means tomorrow", midnight rollover, weekday selection, daylight-saving gap and repeat (in a zone that has them, such as `Europe/London`), late within 10 minutes, missed after 10 minutes, several missed days giving one summary, snooze.
 2. **Storage tests:** two writers do not lose an update, a corrupt file is reported and left untouched, a second watcher is refused.
-3. **End-to-end test:** start the real program as a subprocess with a temporary data folder and sound disabled, add an alarm a few seconds away, and check that it rings exactly once.
+3. **End-to-end test:** start the real program as a subprocess with a temporary data folder (`ALARM_CLOCK_HOME`) and sound disabled (`ALARM_CLOCK_SOUND=off`), add an alarm a few seconds away, and check that it rings exactly once.
 4. **Manual checks, on the recording:** hear the sound; put the laptop to sleep past an alarm and check the late and missed reports. Sleep is the riskiest assumption and automated tests cannot cover it.
 
 The README will state what was tested automatically, what was tested by hand, and what was not tested.
