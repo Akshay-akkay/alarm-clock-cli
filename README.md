@@ -125,11 +125,13 @@ A missed or unanswered one-off stays in `alarm list`, marked as such, until you 
 ## Testing
 
 ```
-pip install pytest
-pytest
+python3 -m pip install --group dev
+./check
 ```
 
-334 tests, about 35 seconds. They pass on Python 3.11 and 3.14.
+`./check` is the one command that must pass: it lints, then runs the tests. CI runs the same file on macOS with Python 3.11 and 3.14 (`.github/workflows/check.yml`).
+
+334 tests, about 35 seconds. No test is allowed to run for more than a minute, so a hung test fails instead of holding up the run.
 
 ### Tested automatically
 
@@ -141,11 +143,15 @@ pytest
 | Ringing: Enter, snooze, the time limit, a closed stdin, Ctrl+D, a stray Enter, the sound stopping, the bell fallback | A pipe or a pseudo-terminal as the keyboard, and small shell commands as the sound player. No test makes a real sound. |
 | The whole program | `tests/test_end_to_end.py` starts the real program as separate processes with the real clock: an alarm added from a second process rings on time, once and only once. |
 
-The tests themselves were checked. After each step the code was broken on purpose, more than 40 different ways in all, to confirm that a test failed each time. Where one did not, or where the test run hung instead of failing, a test was added or fixed.
+The tests themselves were checked. After each step the code was broken on purpose, 43 different ways in all, to confirm that a test failed each time. Where one did not, or where the test run hung instead of failing, a test was added or fixed. Those 43 breakages are kept in `tools/breakages.py`, which puts each one into a copy of the project and reports any that the tests miss:
+
+```
+python3 tools/breakages.py
+```
 
 ### Tested by hand
 
-Two things cannot be tested automatically and matter most. Both were done by hand, on the screen recording:
+Two things cannot be tested automatically and matter most. Both were done by hand:
 
 | Check | How | Result |
 |---|---|---|

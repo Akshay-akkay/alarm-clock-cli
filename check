@@ -1,0 +1,14 @@
+#!/bin/sh
+# Everything that must pass before a commit. CI runs exactly this file.
+#
+#   ./check                                      lint, then every test
+#   ./check tests/test_schedule.py -k weekday    extra arguments go to pytest
+#
+# Needs the development tools:   python3 -m pip install --group dev
+# To use another interpreter:    PYTHON=python3.14 ./check
+set -eu
+cd "$(dirname "$0")"
+PYTHON="${PYTHON:-python3}"
+
+"$PYTHON" -m ruff check src tests tools
+"$PYTHON" -m pytest "$@"

@@ -10,7 +10,7 @@ dependencies = []
 alarm = "alarm_clock.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff>=0.6"]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -19,3 +19,15 @@ build-backend = "setuptools.build_meta"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# No test takes more than a few seconds. One still running after a minute is
+# hung, and it must fail on its own instead of holding up the whole run.
+timeout = 60
+# Without the plugin the line above is silently ignored, so insist on it.
+required_plugins = ["pytest-timeout"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+# Mistakes, not style: syntax errors, undefined names, unused imports and names.
+select = ["E9", "F"]
