@@ -1,8 +1,16 @@
+# macOS
 .DS_Store
+
+# Python
 __pycache__/
 *.pyc
-.pytest_cache/
 .venv/
+
+# Packaging: left behind by `pip install .`
 *.egg-info/
-dist/
 build/
+dist/
+
+# Test and lint tools
+.pytest_cache/
+.ruff_cache/
